@@ -1,0 +1,80 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: billing-app
+  labels:
+    app: billing-app
+    tier: backend
+spec:
+  serviceName: billing-app
+  replicas: 1
+  selector:
+    matchLabels:
+      app: billing-app
+  template:
+    metadata:
+      labels:
+        app: billing-app
+        tier: backend
+    spec:
+      containers:
+      - name: billing-app
+        image: yourdockerusername/billing-app:latest
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8081
+          name: http
+          protocol: TCP
+        env:
+        - name: PORT
+          value: "8081"
+        - name: NODE_ENV
+          value: "production"
+        - name: DB_HOST
+          value: "billingdb"
+        - name: DB_PORT
+          value: "5432"
+        - name: DB_NAME
+          value: "billing"
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: billing-secrets
+              key: db-user
+              optional: true
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: billing-secrets
+              key: db-password
+              optional: true
+        - name: RABBITMQ_URL
+          valueFrom:
+            secretKeyRef:
+              name: billing-secrets
+              key: rabbitmq-url
+              optional: true
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "200m"
+          limits:
+            memory: "512Mi"
+            cpu: "400m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8081
+          initialDelaySeconds: 45
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8081
+          initialDelaySeconds: 15
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+      restartPolicy: Always

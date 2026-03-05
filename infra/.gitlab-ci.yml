@@ -1,0 +1,240 @@
+stages:
+  - init
+  - validate
+  - plan
+  - apply_staging
+  - approval
+  - apply_production
+
+variables:
+  TF_VERSION: "1.9.4"
+  TF_STAGING_DIR: "terraform/staging"
+  TF_PRODUCTION_DIR: "terraform/production"
+  AWS_DEFAULT_REGION: "eu-west-2"
+
+before_script:
+  - apt-get update && apt-get install -y curl unzip
+  - curl -LO https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip
+  - unzip -o terraform_${TF_VERSION}_linux_amd64.zip
+  - mv terraform /usr/local/bin/
+  - terraform --version
+  - export AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+  - export AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+  - export AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
+
+# ========================================
+# INIT STAGE
+# ========================================
+init_staging:
+  stage: init
+  image: ubuntu:latest
+  script:
+    - echo "Initializing Terraform for STAGING..."
+    - cd $TF_STAGING_DIR
+    - terraform init
+    - echo "Terraform initialized successfully"
+  artifacts:
+    paths:
+      - $TF_STAGING_DIR/.terraform
+      - $TF_STAGING_DIR/.terraform.lock.hcl
+    expire_in: 2 hours
+  only:
+    - main
+
+init_production:
+  stage: init
+  image: ubuntu:latest
+  script:
+    - echo "Initializing Terraform for PRODUCTION..."
+    - cd $TF_PRODUCTION_DIR
+    - terraform init
+    - echo "Terraform initialized successfully"
+  artifacts:
+    paths:
+      - $TF_PRODUCTION_DIR/.terraform
+      - $TF_PRODUCTION_DIR/.terraform.lock.hcl
+    expire_in: 2 hours
+  only:
+    - main
+
+# ========================================
+# VALIDATE STAGE
+# ========================================
+validate_staging:
+  stage: validate
+  image: ubuntu:latest
+  script:
+    - echo "Validating Terraform configuration for STAGING..."
+    - cd $TF_STAGING_DIR
+    - terraform validate
+    - echo "Terraform configuration is valid"
+  dependencies:
+    - init_staging
+  only:
+    - main
+
+validate_production:
+  stage: validate
+  image: ubuntu:latest
+  script:
+    - echo "Validating Terraform configuration for PRODUCTION..."
+    - cd $TF_PRODUCTION_DIR
+    - terraform validate
+    - echo "Terraform configuration is valid"
+  dependencies:
+    - init_production
+  only:
+    - main
+
+# ========================================
+# PLAN STAGE
+# ========================================
+plan_staging:
+  stage: plan
+  image: ubuntu:latest
+  script:
+    - echo "Creating Terraform plan for STAGING..."
+    - cd $TF_STAGING_DIR
+    - terraform plan -out=tfplan
+    - echo "Terraform plan created successfully"
+    - echo "============================================"
+    - echo "Review the plan above before applying"
+    - echo "============================================"
+  dependencies:
+    - init_staging
+    - validate_staging
+  artifacts:
+    paths:
+      - $TF_STAGING_DIR/tfplan
+      - $TF_STAGING_DIR/.terraform
+      - $TF_STAGING_DIR/.terraform.lock.hcl
+    expire_in: 2 hours
+  only:
+    - main
+
+plan_production:
+  stage: plan
+  image: ubuntu:latest
+  script:
+    - echo "Creating Terraform plan for PRODUCTION..."
+    - cd $TF_PRODUCTION_DIR
+    - terraform plan -out=tfplan
+    - echo "Terraform plan created successfully"
+    - echo "============================================"
+    - echo "Review the plan above before applying"
+    - echo "============================================"
+  dependencies:
+    - init_production
+    - validate_production
+  artifacts:
+    paths:
+      - $TF_PRODUCTION_DIR/tfplan
+      - $TF_PRODUCTION_DIR/.terraform
+      - $TF_PRODUCTION_DIR/.terraform.lock.hcl
+    expire_in: 2 hours
+  only:
+    - main
+
+# ========================================
+# APPLY TO STAGING
+# ========================================
+apply_staging:
+  stage: apply_staging
+  image: ubuntu:latest
+  script:
+    - echo "Applying Terraform configuration to STAGING..."
+    - cd $TF_STAGING_DIR
+    - terraform apply -auto-approve tfplan
+    - echo "============================================"
+    - echo "STAGING Infrastructure deployed successfully!"
+    - echo "============================================"
+    - terraform output
+  dependencies:
+    - plan_staging
+  environment:
+    name: staging
+    on_stop: destroy_staging
+  only:
+    - main
+
+# ========================================
+# MANUAL APPROVAL
+# ========================================
+approval:
+  stage: approval
+  image: ubuntu:latest
+  script:
+    - echo "====================================="
+    - echo "MANUAL APPROVAL REQUIRED"
+    - echo "====================================="
+    - echo "STAGING infrastructure has been deployed"
+    - echo "Please verify the infrastructure before proceeding to PRODUCTION"
+    - echo ""
+    - echo "Verify:"
+    - echo "  - EKS cluster is running"
+    - echo "  - Node groups are healthy"
+    - echo "  - VPC and networking configured correctly"
+    - echo ""
+    - echo "Click 'Play' button to proceed with PRODUCTION deployment"
+    - echo "====================================="
+  when: manual
+  only:
+    - main
+
+# ========================================
+# APPLY TO PRODUCTION
+# ========================================
+apply_production:
+  stage: apply_production
+  image: ubuntu:latest
+  script:
+    - echo "Applying Terraform configuration to PRODUCTION..."
+    - cd $TF_PRODUCTION_DIR
+    - terraform apply -auto-approve tfplan
+    - echo "============================================"
+    - echo "PRODUCTION Infrastructure deployed successfully!"
+    - echo "============================================"
+    - terraform output
+  dependencies:
+    - plan_production
+  environment:
+    name: production
+    on_stop: destroy_production
+  when: manual
+  only:
+    - main
+
+# ========================================
+# DESTROY JOBS (Manual, for cleanup)
+# ========================================
+destroy_staging:
+  stage: apply_staging
+  image: ubuntu:latest
+  script:
+    - echo "WARNING: Destroying STAGING infrastructure..."
+    - cd $TF_STAGING_DIR
+    - terraform init
+    - terraform destroy -auto-approve
+    - echo "STAGING infrastructure destroyed"
+  environment:
+    name: staging
+    action: stop
+  when: manual
+  only:
+    - main
+
+destroy_production:
+  stage: apply_production
+  image: ubuntu:latest
+  script:
+    - echo "WARNING: Destroying PRODUCTION infrastructure..."
+    - cd $TF_PRODUCTION_DIR
+    - terraform init
+    - terraform destroy -auto-approve
+    - echo "PRODUCTION infrastructure destroyed"
+  environment:
+    name: production
+    action: stop
+  when: manual
+  only:
+    - main

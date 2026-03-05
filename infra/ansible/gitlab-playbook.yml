@@ -1,0 +1,260 @@
+---
+- name: Deploy and Configure GitLab with Repositories and Runners
+  hosts: gitlab_server
+  become: yes
+  vars:
+    gitlab_external_url: "http://{{ ansible_host }}"
+    gitlab_root_password: "{{ vault_gitlab_root_password | default('CodeKeeper2024!') }}"
+    gitlab_personal_access_token: "{{ vault_gitlab_personal_token }}"
+    gitlab_ci_runner_executor: "shell"
+    repositories:
+      - name: "api-gateway"
+        description: "API Gateway microservice - routes requests to backend services"
+      - name: "inventory-app"
+        description: "Inventory management microservice with PostgreSQL"
+      - name: "billing-app"
+        description: "Billing microservice with RabbitMQ and PostgreSQL"
+      - name: "infra"
+        description: "Infrastructure as Code - Terraform and Ansible"
+
+  tasks:
+    # ========================================
+    # System Preparation
+    # ========================================
+    - name: Update and upgrade apt packages
+      apt:
+        update_cache: yes
+        upgrade: dist
+        cache_valid_time: 3600
+
+    - name: Install required dependencies
+      apt:
+        name:
+          - curl
+          - openssh-server
+          - ca-certificates
+          - tzdata
+          - perl
+        state: present
+
+    # ========================================
+    # GitLab Installation
+    # ========================================
+    - name: Add GitLab package repository
+      shell: |
+        curl https://packages.gitlab.com/install/repositories/gitlab/gitlab-ee/script.deb.sh | bash
+      args:
+        executable: /bin/bash
+        creates: /etc/apt/sources.list.d/gitlab_gitlab-ee.list
+
+    - name: Update apt package list after adding GitLab repo
+      apt:
+        update_cache: yes
+
+    - name: Install GitLab
+      shell: |
+        EXTERNAL_URL="{{ gitlab_external_url }}" apt-get install -y gitlab-ee
+      args:
+        creates: /opt/gitlab
+
+    - name: Wait for GitLab to initialize
+      wait_for:
+        path: /var/opt/gitlab/bootstrapped
+        timeout: 300
+
+    - name: Set GitLab root password
+      shell: |
+        gitlab-rails runner "user = User.find_by_username('root'); user.password = '{{ gitlab_root_password }}'; user.password_confirmation = '{{ gitlab_root_password }}'; user.save!"
+      no_log: true
+
+    - name: Reconfigure GitLab
+      command: gitlab-ctl reconfigure
+      register: gitlab_reconfigure
+      changed_when: "'gitlab Reconfigured!' in gitlab_reconfigure.stdout"
+
+    - name: Restart GitLab
+      command: gitlab-ctl restart
+
+    - name: Wait for GitLab to be ready
+      uri:
+        url: "{{ gitlab_external_url }}"
+        status_code: 200
+        timeout: 300
+      register: result
+      until: result.status == 200
+      retries: 30
+      delay: 10
+
+    # ========================================
+    # GitLab Runner Installation
+    # ========================================
+    - name: Download GitLab Runner binary
+      get_url:
+        url: https://gitlab-runner-downloads.s3.amazonaws.com/latest/binaries/gitlab-runner-linux-amd64
+        dest: /usr/local/bin/gitlab-runner
+        mode: '0755'
+
+    - name: Create GitLab Runner user
+      user:
+        name: gitlab-runner
+        comment: 'GitLab Runner'
+        create_home: yes
+        shell: /bin/bash
+        state: present
+
+    - name: Install GitLab Runner
+      command: gitlab-runner install --user=gitlab-runner --working-directory=/home/gitlab-runner
+      args:
+        creates: /etc/systemd/system/gitlab-runner.service
+
+    - name: Start GitLab Runner service
+      systemd:
+        name: gitlab-runner
+        state: started
+        enabled: yes
+
+    # ========================================
+    # Create GitLab Projects
+    # ========================================
+    - name: Create GitLab Projects for Each Repository
+      uri:
+        url: "{{ gitlab_external_url }}/api/v4/projects"
+        method: POST
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_personal_access_token }}"
+        body_format: json
+        body:
+          name: "{{ item.name }}"
+          description: "{{ item.description }}"
+          initialize_with_readme: true
+          visibility: "private"
+        status_code: [200, 201, 400]
+        validate_certs: no
+      loop: "{{ repositories }}"
+      register: created_projects
+      failed_when: 
+        - created_projects.status not in [200, 201, 400]
+        - "'already been taken' not in (created_projects.json.message | default(''))"
+
+    - name: Wait for projects to be fully created
+      pause:
+        seconds: 5
+
+    # ========================================
+    # Fetch Runner Registration Tokens
+    # ========================================
+    - name: Get list of all projects
+      uri:
+        url: "{{ gitlab_external_url }}/api/v4/projects"
+        method: GET
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_personal_access_token }}"
+        validate_certs: no
+      register: all_projects
+
+    - name: Fetch Runner Registration Token for Each Project
+      uri:
+        url: "{{ gitlab_external_url }}/api/v4/projects/{{ item.id }}"
+        method: GET
+        headers:
+          PRIVATE-TOKEN: "{{ gitlab_personal_access_token }}"
+        validate_certs: no
+      loop: "{{ all_projects.json }}"
+      when: item.name in (repositories | map(attribute='name') | list)
+      register: project_details
+
+    # ========================================
+    # Register GitLab Runners
+    # ========================================
+    - name: Register GitLab Runner for Each Project
+      shell: |
+        gitlab-runner register --non-interactive \
+          --url "{{ gitlab_external_url }}" \
+          --registration-token "{{ item.json.runners_token }}" \
+          --executor "{{ gitlab_ci_runner_executor }}" \
+          --description "{{ item.json.name }}-runner" \
+          --tag-list "docker,shell" \
+          --run-untagged=true \
+          --locked=false
+      loop: "{{ project_details.results }}"
+      when: item.json is defined and item.json.runners_token is defined
+      ignore_errors: yes
+
+    # ========================================
+    # Install Docker for Runners
+    # ========================================
+    - name: Install Docker dependencies
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+
+    - name: Install Docker
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+        state: present
+        update_cache: yes
+
+    - name: Add gitlab-runner user to docker group
+      user:
+        name: gitlab-runner
+        groups: docker
+        append: yes
+
+    - name: Start Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    # ========================================
+    # Install kubectl for Kubernetes deployments
+    # ========================================
+    - name: Download kubectl
+      get_url:
+        url: "https://dl.k8s.io/release/v1.28.0/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: '0755'
+
+    - name: Verify kubectl installation
+      command: kubectl version --client
+      register: kubectl_version
+      changed_when: false
+
+    # ========================================
+    # Final Information
+    # ========================================
+    - name: Display GitLab information
+      debug:
+        msg:
+          - "============================================"
+          - "GitLab Installation Complete!"
+          - "============================================"
+          - "GitLab URL: {{ gitlab_external_url }}"
+          - "Username: root"
+          - "Password: {{ gitlab_root_password }}"
+          - ""
+          - "Created Repositories:"
+          - "{% for repo in repositories %}- {{ repo.name }}: {{ gitlab_external_url }}/root/{{ repo.name }}{% endfor %}"
+          - ""
+          - "GitLab Runner installed and registered"
+          - "Docker installed for CI/CD pipelines"
+          - "kubectl installed for Kubernetes deployments"
+          - "============================================"
